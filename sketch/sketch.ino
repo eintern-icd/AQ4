@@ -1,87 +1,44 @@
-//"NPD-NORVI X-AQ4"
-// CH1 / CH2 : 0-10V   (voltage outputs)
-// CH3 / CH4 : 0-20mA  (current outputs)
-//===============
+// NORVI-X-AQ4 MASTER - ESP32-S3 (v3)
+// CH1/CH2: 0-10 V; CH3/CH4: 4-20 mA
+// ON/OFF per channel, default ON value per channel.
+// Needs the new NORVI_X_AQ4_SLAVE.ino (regs 25..33, reg 24 high nibble).
+// Fail-safe protocol: heartbeat reads slave registers 1..24 every 1 s.
+// All channels start OFF at power-up; switch them ON from the screen.
+// Shared I2C bus: no GPIO clock-pulsing recovery is performed. The I2C driver
+// is restarted after 3 failed heartbeats in a row.
+
+
 #include <Wire.h>
+#include "RTClib.h"
 #include <SPI.h>
+#include "FS.h"
+#include "SD.h"
+#include "TFT_eSPI.h"
 #include <CST816S.h>
+#include "Free_Fonts.h"
 
-// ===================== LovyanGFX display setup =====================
-#define LGFX_USE_V1
-#include <LovyanGFX.hpp>
 
-class LGFX : public lgfx::LGFX_Device {
-  lgfx::Panel_ST7789 _panel;
-  lgfx::Bus_SPI      _bus;
-public:
-  LGFX(void) {
-    { // ---- Display shares the main SPI bus with SD + Ethernet ----
-      auto c = _bus.config();
-      c.spi_host    = SPI2_HOST;   // FSPI - same host the Arduino SPI object uses on the S3
-      c.spi_mode    = 0;
-      c.freq_write  = 27000000;    // keep modest on a shared bus (SD/W5500 present)
-      c.freq_read   = 16000000;
-      c.spi_3wire   = false;
-      c.use_lock    = true;
-      c.dma_channel = SPI_DMA_CH_AUTO;
-      c.pin_sclk    = 12;          // shared SCLK
-      c.pin_mosi    = 11;          // shared MOSI
-      c.pin_miso    = 13;          // shared MISO
-      c.pin_dc      = 46;          // TFT_DC (display-only)
-      _bus.config(c);
-      _panel.setBus(&_bus);
-    }
-    { auto c = _panel.config();
-      c.pin_cs   = 45;             // TFT_CS
-      c.pin_rst  = 47;             // TFT_RST (shared with touch RST)
-      c.pin_busy = -1;
-      c.panel_width  = 240;
-      c.panel_height = 320;        // set 240 if your panel is 240x240
-      c.offset_x = 0;
-      c.offset_y = 0;
-      c.offset_rotation = 0;
-      c.readable   = false;
-      c.invert     = true;         // panel inversion ON
-      c.rgb_order  = false;        // RGB order (red/blue were swapped on the panel with true)
-      c.dlen_16bit = false;
-      c.bus_shared = true;         // IMPORTANT: SD/Ethernet share this bus
-      _panel.config(c);
-    }
-    setPanel(&_panel);
-  }
-};
-LGFX tft;
-
-// LovyanGFX already defines these, but guard just in case
-#ifndef TFT_BLACK
-#define TFT_BLACK   0x0000
-#define TFT_WHITE   0xFFFF
-#define TFT_RED     0xF800
-#define TFT_GREEN   0x07E0
-#define TFT_BLUE    0x001F
-#define TFT_YELLOW  0xFFE0
-#define TFT_CYAN    0x07FF
-#define TFT_MAGENTA 0xF81F
-#endif
-// ==================================================================
-
-#define SDA   8
-#define SCL   9
-
-#define MISO 13
-#define MOSI 11
-#define SCLK 12
-
+#define SDA_PIN 8
+#define SCL_PIN 9
+#define MISO_PIN 13
+#define MOSI_PIN 11
+#define SCLK_PIN 12
 #define PORT_RST 38
-
-// ================= AQ4 slave (DAC) I2C target =================
+#define SD_chipSelect 42
 #define DAC_ADDR 0x5F
 
-CST816S touch(8, 9, 47, 48);   // sda, scl, rst, irq
 
-// =========================================================
-// Channel model
-// =========================================================
+#define HEARTBEAT_INTERVAL_MS 1000UL
+#define HW_RECOVERY_RETRY_MS 10000UL   // retry interval after a latched hardware fault
+#define I2C_TIMEOUT_MS 50
+#define FAILSAFE_MODE_DEFAULT 0xA0  // CH1/2 zero DAC; CH3/4 HIGH-Z
+#define RECOVERY_COMMAND 0xA5
+
+
+CST816S touch(8, 9, 47, 48);
+TFT_eSPI tft = TFT_eSPI();
+
+
 struct Channel {
   const char* label;
   float value;
@@ -89,69 +46,324 @@ struct Channel {
   float maxV;
   float step;
   const char* unit;
-  int   ioChannel;   // 1..4, matches AQ4 register map
+  uint8_t ioChannel;
 };
+
 
 Channel channels[4] = {
-  { "CH1", 0.0, 0.0, 10.0, 0.5, "V",  1 },
-  { "CH2", 0.0, 0.0, 10.0, 0.5, "V",  2 },
-  { "CH3", 0.0, 0.0, 20.0, 0.5, "mA", 3 },
-  { "CH4", 0.0, 0.0, 20.0, 0.5, "mA", 4 },
+  {"CH1", 0.0, 0.0, 10.0, 0.5, "V", 1},
+  {"CH2", 0.0, 0.0, 10.0, 0.5, "V", 2},
+  {"CH3", 4.0, 4.0, 20.0, 0.5, "mA", 3},
+  {"CH4", 4.0, 4.0, 20.0, 0.5, "mA", 4}
 };
 
-int activeCh = 0;
-String lastStatus = "";
-uint16_t statusColor = TFT_CYAN;   // cyan = OK, red = I2C failure
 
+int activeCh = 0;
+String lastStatus = "Starting...";
+String commStatus = "AQ4: checking";
+bool aq4Online = false;
+bool failsafeReported = false;
+uint32_t lastHeartbeatMs = 0;
+uint32_t lastRecoveryMs = 0;
+uint8_t i2cFailCount = 0;
+uint8_t hbFailCount = 0;              // failed heartbeats in a row
+uint8_t slaveSnapshot[24] = {0};
+uint8_t chActiveMask = 0x00;          // bit n = CH(n+1) is outputting (normal operation)
+uint16_t hwLatch = 0;                 // latched alert bits reported by the slave
+uint16_t sentCode[4] = {0, 0, 0, 0};  // last DAC code actually written to the slave
+bool chOn[4] = {false, false, false, false};      // ALL channels start OFF at power-up
+float onValue[4] = {0.0f, 0.0f, 4.0f, 4.0f};      // value used when a channel is switched ON
+uint8_t chEnabledMask = 0x00;                     // slave's enable state (reg 24 high nibble)
 int16_t W, H;
 
+
 struct Rect { int16_t x, y, w, h; };
-
-Rect chBtn[4];
-Rect btnMinus, btnPlus;
-Rect btnSend;
-
-int valueAreaTop, valueAreaH;
-int statusAreaTop, statusAreaH;
-
+Rect chBtn[4], btnMinus, btnPlus, btnSend, btnOnOff, btnSetDef;
+int valueAreaTop, valueAreaH, statusAreaTop, statusAreaH;
 unsigned long lastTouchMs = 0;
 const unsigned long TOUCH_DEBOUNCE_MS = 220;
 
-uint8_t i2cFailCount = 0;
 
-// =========================================================
+// The slave also limits current outputs to 4-20 mA; the master does the same
+// so the screen never shows a value the module will not output.
+static uint16_t codeFor(const Channel &c, float value) {
+  const bool isCurrent = (c.ioChannel > 2);
+  if (isCurrent) {
+    if (value < 4.0f)  value = 4.0f;
+    if (value > 20.0f) value = 20.0f;
+  }
+  const float fullScale = isCurrent ? 25.0f : 11.0f;
+  float code = (value / fullScale) * 8191.0f;
+  if (code < 0) code = 0;
+  if (code > 8191) code = 8191;
+  return (uint16_t)(code + 0.5f);
+}
+
+
+static uint16_t dacCodeFor(const Channel &c) { return codeFor(c, c.value); }
+
+
+String describeHwLatch(uint16_t m) {
+  String r;
+  for (int i = 0; i < 4; i++)
+    if (m & (1 << i)) { if (r.length()) r += ","; r += "CH" + String(i + 1); }
+  static const struct { uint8_t bit; const char *name; } g[] = {
+    {4, "TEMP"}, {5, "CHGPUMP"}, {6, "ALDO5V"}, {7, "AVDD"}, {8, "DVCC"},
+    {9, "ALDO1V8"}, {12, "SPI-CLK"}, {13, "SPI-CRC"}, {14, "CAL-MEM"}, {15, "RESET"}
+  };
+  for (auto &x : g)
+    if (m & (1 << x.bit)) { if (r.length()) r += ","; r += x.name; }
+  return r;
+}
+
+
+bool writeRegisters(uint8_t startReg, const uint8_t *data, size_t len) {
+  Wire.beginTransmission(DAC_ADDR);
+  Wire.write(startReg);
+  for (size_t i = 0; i < len; ++i) Wire.write(data[i]);
+  uint8_t err = Wire.endTransmission(true);
+  if (err != 0) {
+    Serial.printf("AQ4 I2C write failed reg=%u err=%u\n", startReg, err);
+    if (i2cFailCount < 255) ++i2cFailCount;
+    return false;
+  }
+  i2cFailCount = 0;
+  return true;
+}
+
+
+bool writeRegister(uint8_t reg, uint8_t value) {
+  return writeRegisters(reg, &value, 1);
+}
+
+
+// The slave always returns registers from 1, so the pointer write is not
+// needed (one bus transaction less).
+bool readSlaveRegisters(uint8_t *dst, size_t len) {
+  size_t received = Wire.requestFrom((uint8_t)DAC_ADDR, (uint8_t)len, (uint8_t)true);
+  if (received != len) {
+    while (Wire.available()) (void)Wire.read();
+    Serial.printf("AQ4 short read: %u/%u\n", (unsigned)received, (unsigned)len);
+    return false;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    if (!Wire.available()) return false;
+    dst[i] = (uint8_t)Wire.read();
+  }
+  return true;
+}
+
+
+// ---------------- ON/OFF and default-value helpers ----------------
+uint8_t enableMask() {
+  uint8_t m = 0;
+  for (uint8_t i = 0; i < 4; ++i) if (chOn[i]) m |= (1 << i);
+  return m;
+}
+
+
+bool writeEnableMask() { return writeRegister(25, enableMask()); }
+
+
+// Default ON value of channel i -> slave regs 26 + 2*i
+bool writeOnValue(uint8_t i) {
+  uint16_t code = codeFor(channels[i], onValue[i]);
+  uint8_t b[2] = {(uint8_t)(code >> 8), (uint8_t)code};
+  return writeRegisters(26 + 2 * i, b, 2);
+}
+
+
+// Reads the slave and refreshes chActiveMask, chEnabledMask and hwLatch.
+bool refreshChannelState(uint8_t *dOut = nullptr) {
+  uint8_t d[24];
+  if (!readSlaveRegisters(d, sizeof(d))) return false;
+  chActiveMask  = d[23] & 0x0F;
+  chEnabledMask = d[23] >> 4;
+  hwLatch = (uint16_t)d[21] | ((uint16_t)d[22] << 8);
+  if (dOut) memcpy(dOut, d, sizeof(d));
+  return true;
+}
+
+
+// ---------------- Configuration and recovery ----------------
+// Uses the last SENT codes, not the unsent value shown on the screen,
+// so a recovery never makes an output jump to a value nobody pressed SEND for.
+// The ON values (regs 26..33) are written BEFORE the enable mask (reg 25),
+// because switching a channel ON loads its ON value.
+bool sendNormalConfiguration() {
+  const uint8_t cfg = 0x0C;   // CH1/2 voltage, CH3/4 current
+  if (!writeRegister(1, cfg)) return false;
+
+
+  uint8_t normal[8];
+  for (uint8_t ch = 0; ch < 4; ++ch) {
+    normal[ch * 2]     = (uint8_t)(sentCode[ch] >> 8);
+    normal[ch * 2 + 1] = (uint8_t)sentCode[ch];
+  }
+  if (!writeRegisters(3, normal, sizeof(normal))) return false;
+
+
+  uint8_t safe[9] = {FAILSAFE_MODE_DEFAULT, 0,0,0,0,0,0,0,0};
+  if (!writeRegisters(11, safe, sizeof(safe))) return false;
+
+
+  for (uint8_t i = 0; i < 4; ++i)                // ON values first ...
+    if (!writeOnValue(i)) return false;
+  if (!writeEnableMask()) return false;          // ... then the enable mask
+  return true;
+}
+
+
+bool requestSlaveRecovery() {
+  // Recovery is only requested after every normal and safe setting was written.
+  if (!sendNormalConfiguration()) return false;
+  uint8_t check[24];
+  if (!readSlaveRegisters(check, sizeof(check))) return false;
+  // Verify the two configuration bytes and fail-safe mode were accepted.
+  if (check[0] != 0x0C || check[10] != FAILSAFE_MODE_DEFAULT) {
+    Serial.println("AQ4 recovery pre-check mismatch");
+    return false;
+  }
+  if (!writeRegister(20, RECOVERY_COMMAND)) return false;
+  return true;
+}
+
+
+// Reads regs 1..24:
+//   data[1]  reg 2  live alert bits
+//   data[20] reg 21 status (bit0 comm fault, bit1 hardware fault, ...)
+//   data[21] reg 22 + data[22] reg 23: latched hardware alert bits (the cause)
+//   data[23] reg 24 low nibble = channels outputting, high nibble = channels enabled
+// The hardware cause is shown FIRST, even when a comm fault is also latched,
+// so the user always sees the real problem.
+void serviceHeartbeat() {
+  const uint32_t now = millis();
+  if (now - lastHeartbeatMs < HEARTBEAT_INTERVAL_MS) return;
+  lastHeartbeatMs = now;
+
+
+  uint8_t data[24];
+  if (!readSlaveRegisters(data, sizeof(data))) {
+    if (++hbFailCount >= 3) {          // 3 failed heartbeats in a row (about 3 s)
+      hbFailCount = 0;
+      Wire.end();
+      Wire.begin(SDA_PIN, SCL_PIN);
+      Wire.setTimeOut(I2C_TIMEOUT_MS);
+      Serial.println("AQ4: I2C driver restarted after repeated read failures");
+    }
+    aq4Online = false;
+    commStatus = "AQ4: COMM LOST";
+    if (!failsafeReported) {
+      lastStatus = "Communication lost - slave fail-safe";
+      failsafeReported = true;
+      drawStatusArea();
+    }
+    drawCommStatus();
+    return;
+  }
+
+
+  memcpy(slaveSnapshot, data, sizeof(data));
+  hbFailCount = 0;
+  aq4Online = true;
+
+
+  const uint8_t status = data[20];
+  const bool commFault = status & 0x01;
+  const bool hwFault   = status & 0x02;
+  hwLatch = (uint16_t)data[21] | ((uint16_t)data[22] << 8);
+  const uint8_t newActive = data[23] & 0x0F;
+  chEnabledMask = data[23] >> 4;
+
+
+  if (hwFault) {
+    commStatus = "HW FAULT " + describeHwLatch(hwLatch);
+    lastStatus = String("Alert 0x") + String(hwLatch, HEX) +
+                 (commFault ? " (+ comm fault latched)" : "");
+  } else if (commFault) {
+    commStatus = "AQ4: FAILSAFE (comm)";
+  } else {
+    commStatus = "AQ4: ONLINE";
+  }
+
+
+  if (commFault || hwFault) {
+    // comm fault: retry every heartbeat; hardware fault: slower retry
+    const uint32_t retryMs = commFault ? 0 : HW_RECOVERY_RETRY_MS;
+    if (now - lastRecoveryMs >= retryMs) {
+      lastRecoveryMs = now;
+      bool ok = requestSlaveRecovery();
+      if (!hwFault) lastStatus = ok ? "AQ4 recovery requested" : "AQ4 recovery failed";
+      Serial.printf("AQ4 status=0x%02X latch=0x%04X active=0x%X recovery %s\n",
+                    status, hwLatch, newActive, ok ? "sent" : "FAILED");
+    }
+    failsafeReported = true;
+  } else if (failsafeReported) {
+    lastStatus = "AQ4 online";
+    failsafeReported = false;
+  }
+
+
+  if (newActive != chActiveMask) {      // channel buttons show which channels output
+    chActiveMask = newActive;
+    drawChannelButtons();
+  }
+  drawCommStatus();
+  drawStatusArea();
+}
+
+
 void setup() {
   Serial.begin(115200);
   delay(300);
 
-  Wire.begin(SDA, SCL);   // single shared bus: touch IC + AQ4 slave
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
   delay(100);
 
+
   touch.begin();
+
 
   pinMode(PORT_RST, OUTPUT);
   digitalWrite(PORT_RST, HIGH);
   delay(100);
 
-  SPI.begin(SCLK, MISO, MOSI);
-  delay(200);
 
-  config_dac(DAC_ADDR, 0, 0, 1, 1);   // CH1/2 = voltage, CH3/4 = current
+  SPI.begin(SCLK_PIN, MISO_PIN, MOSI_PIN);
+  delay(200);
+  SD.begin(SD_chipSelect);
+
 
   tft.init();
+  tft.begin();
   tft.setRotation(0);
-  tft.setTextDatum(lgfx::textdatum_t::baseline_left);   // cursor Y = text baseline, same layout as before
   W = tft.width();
   H = tft.height();
-
   tft.fillScreen(TFT_BLACK);
+
 
   buildLayout();
   drawScreen();
+
+
+  for (uint8_t i = 0; i < 4; ++i) sentCode[i] = dacCodeFor(channels[i]);
+
+
+  // Configure once at boot. If the slave has not booted yet, heartbeat
+  // will detect it later; the slave retains safe defaults independently.
+  if (sendNormalConfiguration()) lastStatus = "Initial AQ4 configuration sent";
+  else lastStatus = "AQ4 not responding at startup";
+  drawStatusArea();
+  lastHeartbeatMs = millis() - HEARTBEAT_INTERVAL_MS;
 }
 
-// =========================================================
+
 void loop() {
+  serviceHeartbeat();
+
+
   if (touch.available()) {
     unsigned long now = millis();
     if (now - lastTouchMs > TOUCH_DEBOUNCE_MS) {
@@ -161,134 +373,114 @@ void loop() {
   }
 }
 
-// =========================================================
-// I2C BUS RECOVERY — same pattern as the old AQ4 master
-// =========================================================
-void i2cBusRecover() {
-  Wire.end();
-  pinMode(SCL, OUTPUT);
-  pinMode(SDA, INPUT_PULLUP);
-  for (int i = 0; i < 9; i++) {
-    digitalWrite(SCL, HIGH); delayMicroseconds(5);
-    digitalWrite(SCL, LOW);  delayMicroseconds(5);
-    if (digitalRead(SDA) == HIGH) break;
-  }
-  pinMode(SDA, OUTPUT);
-  digitalWrite(SDA, LOW);  delayMicroseconds(5);
-  digitalWrite(SCL, HIGH); delayMicroseconds(5);
-  digitalWrite(SDA, HIGH); delayMicroseconds(5);
-  Wire.begin(SDA, SCL);
-  Serial.println("I2C bus recovered");
-}
 
-// =========================================================
-// WRITE DAC CHANNEL — identical register map to the old master
-// =========================================================
-bool write_channel(byte device_address, unsigned int channel, unsigned int value) {
-  Wire.beginTransmission(device_address);
-  Wire.write(1 + (channel * 2));
-  Wire.write(value >> 8);
-  Wire.write(value & 0xFF);
-  byte err = Wire.endTransmission();
-
-  if (err != 0) {
-    Serial.print("I2C TX FAIL err="); Serial.println(err);
-    if (++i2cFailCount >= 2) { i2cBusRecover(); i2cFailCount = 0; }
-    return false;
-  }
-
-  i2cFailCount = 0;
-  return true;
-}
-
-void config_dac(byte device_address, unsigned int c1, unsigned int c2, unsigned int c3, unsigned int c4) {
-  unsigned int tft_cfg = 0;
-  tft_cfg |= (c4 << 3);
-  tft_cfg |= (c3 << 2);
-  tft_cfg |= (c2 << 1);
-  tft_cfg |= c1;
-
-  Wire.beginTransmission(device_address);
-  Wire.write(0x01);
-  Wire.write(tft_cfg);
-  byte err = Wire.endTransmission();
-
-  if (err != 0) {
-    Serial.print("I2C CONFIG FAIL err="); Serial.println(err);
-    if (++i2cFailCount >= 2) { i2cBusRecover(); i2cFailCount = 0; }
+// No bus-wide recovery pulses: this bus is shared with the touchscreen and
+// potentially other peripherals. A timeout is reported and retried normally.
+void write_channel(byte device_address, unsigned int channel, unsigned int value) {
+  if (channel < 1 || channel > 4) return;
+  uint8_t bytes[2] = {(uint8_t)(value >> 8), (uint8_t)value};
+  uint8_t reg = (uint8_t)(1 + channel * 2);
+  if (writeRegisters(reg, bytes, 2)) {
+    sentCode[channel - 1] = (uint16_t)value;   // remember what the slave now holds
   } else {
-    i2cFailCount = 0;
+    commStatus = "AQ4: TX ERROR";
+    aq4Online = false;
   }
 }
 
-// =========================================================
-// Build every rectangle top-to-bottom
-// =========================================================
+
+void config_dac(byte device_address, unsigned int c1, unsigned int c2,
+                unsigned int c3, unsigned int c4) {
+  uint8_t cfg = (uint8_t)((c4 << 3) | (c3 << 2) | (c2 << 1) | c1);
+  if (!writeRegister(1, cfg)) {
+    commStatus = "AQ4: CONFIG ERROR";
+    aq4Online = false;
+  }
+}
+
+
+// If the printed "Layout bottom margin" is negative on your screen,
+// reduce chH and valueAreaH.
 void buildLayout() {
   int margin = 8;
 
   int chW = (W - margin * 5) / 4;
-  int chY = 38;
-  int chH = 46;
+  int chY = 55;
+  int chH = 40;
 
   for (int i = 0; i < 4; i++) {
-    chBtn[i].x = margin + i * (chW + margin);
-    chBtn[i].y = chY;
-    chBtn[i].w = chW;
-    chBtn[i].h = chH;
+    chBtn[i] = {
+      (int16_t)(margin + i * (chW + margin)),
+      (int16_t)chY,
+      (int16_t)chW,
+      (int16_t)chH
+    };
   }
 
-  valueAreaTop = chY + chH + 8;
-  valueAreaH   = 80;
+  valueAreaTop = 101;
+  valueAreaH = 55;
 
-  int stepY = valueAreaTop + valueAreaH + 6;
-  int stepH = 44;
+  int stepY = 162;
+  int stepH = 36;
+
   int smallW = (W - margin * 3) / 2;
 
-  btnMinus.x = margin;
-  btnMinus.y = stepY;
-  btnMinus.w = smallW;
-  btnMinus.h = stepH;
+  btnMinus = {
+    (int16_t)margin, (int16_t)stepY,
+    (int16_t)smallW, (int16_t)stepH
+  };
 
-  btnPlus.x = margin * 2 + smallW;
-  btnPlus.y = stepY;
-  btnPlus.w = smallW;
-  btnPlus.h = stepH;
+  btnPlus = {
+    (int16_t)(margin * 2 + smallW), (int16_t)stepY,
+    (int16_t)smallW, (int16_t)stepH
+  };
 
-  int sendY = stepY + stepH + 8;
-  int sendH = 50;
-  btnSend.x = margin;
-  btnSend.y = sendY;
-  btnSend.w = W - margin * 2;
-  btnSend.h = sendH;
+  int sendY = 204;
+  int sendH = 42;
 
-  statusAreaTop = sendY + sendH + 8;
-  statusAreaH   = 24;
+  btnSend = {
+    (int16_t)margin, (int16_t)sendY,
+    (int16_t)(W - margin * 2), (int16_t)sendH
+  };
 
-  Serial.print("Layout fits, bottom margin = ");
-  Serial.println(H - (statusAreaTop + statusAreaH));
+  int ctlY = 252;
+  int ctlH = 38;
+
+  btnOnOff = {
+    (int16_t)margin, (int16_t)ctlY,
+    (int16_t)smallW, (int16_t)ctlH
+  };
+
+  btnSetDef = {
+    (int16_t)(margin * 2 + smallW), (int16_t)ctlY,
+    (int16_t)smallW, (int16_t)ctlH
+  };
+
+  statusAreaTop = 296;
+  statusAreaH = 24;
+
+  Serial.printf("Layout bottom margin=%d\n",
+                H - (statusAreaTop + statusAreaH));
 }
+
 
 bool inRect(int16_t x, int16_t y, Rect r) {
-  return (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
+  return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
 }
 
-// =========================================================
+
 void handleTouch(int16_t x, int16_t y) {
   for (int i = 0; i < 4; i++) {
-    if (inRect(x, y, chBtn[i])) {
-      activeCh = i;
-      drawScreen();
-      return;
-    }
+    if (inRect(x, y, chBtn[i])) { activeCh = i; drawScreen(); return; }
   }
-
   Channel &c = channels[activeCh];
-
   if (inRect(x, y, btnMinus)) { adjustValue(-c.step); return; }
-  if (inRect(x, y, btnPlus))  { adjustValue(+c.step); return; }
-  if (inRect(x, y, btnSend))  { sendActiveChannel();   return; }
+  if (inRect(x, y, btnPlus)) { adjustValue(c.step); return; }
+  if (inRect(x, y, btnSend)) { sendActiveChannel(); return; }
+  if (inRect(x, y, btnOnOff)) { toggleActiveChannelOnOff(); return; }
+  if (inRect(x, y, btnSetDef)) { setDefaultOnValue(); return; }
 }
+
 
 void adjustValue(float delta) {
   Channel &c = channels[activeCh];
@@ -298,113 +490,243 @@ void adjustValue(float delta) {
   drawValueArea();
 }
 
-// =========================================================
-// Send the active channel's value straight to the AQ4 slave over I2C
-// (same scaling the old master used: 0-10V / 0-20mA -> 13-bit DAC code)
-// =========================================================
-void sendActiveChannel() {
+
+// Switch the selected channel ON or OFF.
+void toggleActiveChannelOnOff() {
   Channel &c = channels[activeCh];
+  const bool turnOn = !chOn[activeCh];
+  chOn[activeCh] = turnOn;
 
-  float fullScale = (c.ioChannel <= 2) ? 11.0 : 25.0;   // AD74412R hardware full-scale: 11V / 25mA
-  uint16_t dac_value = (uint16_t)((c.value / fullScale) * 8191);
-  bool ok = write_channel(DAC_ADDR, c.ioChannel, dac_value);
 
-  if (ok) {
-    lastStatus  = "Sent " + String(c.label) + " = " + String(c.value, 2) + " " + c.unit;
-    statusColor = TFT_CYAN;
-  } else {
-    lastStatus  = "I2C FAIL - not sent";
-    statusColor = TFT_RED;
+  bool ok = true;
+  if (turnOn) {
+    c.value = onValue[activeCh];                          // starts at its default ON value
+    sentCode[activeCh] = codeFor(c, onValue[activeCh]);
+    ok = writeOnValue(activeCh);                          // slave holds the current default
   }
-  Serial.print(c.label); Serial.print(" = "); Serial.print(c.value);
-  Serial.print(" "); Serial.print(c.unit); Serial.print(" | DAC Code = "); Serial.println(dac_value);
+  if (ok) ok = writeEnableMask();
 
+
+  if (!ok) {                                              // keep the screen honest
+    chOn[activeCh] = !turnOn;
+    lastStatus = String(c.label) + ": ON/OFF write failed";
+  } else {
+    delay(20);                                            // let the slave main loop act
+    bool known = refreshChannelState();
+    if (!turnOn) {
+      lastStatus = String(c.label) + " OFF (high impedance)";
+    } else if (known && ((chActiveMask >> activeCh) & 1)) {
+      lastStatus = String(c.label) + " ON = " + String(c.value, 2) + c.unit;
+    } else {
+      lastStatus = String(c.label) + " ON requested - NOT OUTPUT (fail-safe)";
+    }
+  }
+  drawChannelButtons();
+  drawValueArea();
+  drawOnOffButtons();
   drawStatusArea();
 }
 
-// =========================================================
-// Drawing
-// =========================================================
+
+// Stores the value on screen as the default ON value of the selected channel.
+void setDefaultOnValue() {
+  Channel &c = channels[activeCh];
+  onValue[activeCh] = c.value;
+  bool ok = writeOnValue(activeCh);
+  lastStatus = ok ? String(c.label) + " default ON = " + String(c.value, 2) + c.unit
+                  : String(c.label) + ": default write failed";
+  drawValueArea();
+  drawStatusArea();
+}
+
+
+// A write is acknowledged even in fail-safe or while the channel is OFF, so
+// read the slave's channel state afterwards and tell the user the truth.
+void sendActiveChannel() {
+  Channel &c = channels[activeCh];
+  uint16_t code = dacCodeFor(c);
+  write_channel(DAC_ADDR, c.ioChannel, code);
+  delay(15);                                  // let the slave main loop process the write
+
+
+  uint8_t d[24];
+  if (refreshChannelState(d)) {
+    bool outputting = (chActiveMask >> (c.ioChannel - 1)) & 1;
+    bool enabled    = (chEnabledMask >> (c.ioChannel - 1)) & 1;
+    if (outputting) {
+      lastStatus = String("Sent ") + c.label + " = " + String(c.value, 2) + c.unit;
+    } else if (!enabled) {
+      lastStatus = String(c.label) + " is OFF - value stored, switch ON to output";
+    } else {
+      bool hw = (d[20] & 0x02);
+      lastStatus = String(c.label) + " NOT OUTPUT: " +
+                   (hw ? "HW FAULT " + describeHwLatch(hwLatch) : String("fail-safe (comm)")) +
+                   " - value stored";
+    }
+  } else {
+    lastStatus = String(c.label) + ": sent, output state unknown";
+  }
+  Serial.printf("%s = %.2f%s | DAC=%u | %s\n", c.label, c.value, c.unit, code,
+                lastStatus.c_str());
+  drawChannelButtons();
+  drawStatusArea();
+  drawCommStatus();
+}
+
+
 void drawScreen() {
   tft.fillScreen(TFT_BLACK);
-
   tft.setTextColor(TFT_YELLOW);
-  tft.setFont(&fonts::FreeSansBold12pt7b);
+  tft.setFreeFont(FSSB12);
   tft.setCursor(8, 20);
   tft.print("NORVI-X-AQ4");
-
   drawChannelButtons();
   drawValueArea();
   drawStepButtons();
   drawSendButton();
+  drawOnOffButtons();
   drawStatusArea();
+  drawCommStatus();
 }
 
+
+// Border: green = outputting, red = enabled but in fail-safe, grey = switched OFF.
 void drawChannelButtons() {
   for (int i = 0; i < 4; i++) {
     bool active = (i == activeCh);
+    bool outputting = (chActiveMask >> i) & 1;
+    uint16_t border = !chOn[i] ? TFT_LIGHTGREY : (outputting ? TFT_GREEN : TFT_RED);
     uint16_t fill = active ? TFT_BLUE : TFT_DARKGREY;
     tft.fillRoundRect(chBtn[i].x, chBtn[i].y, chBtn[i].w, chBtn[i].h, 6, fill);
-    tft.drawRoundRect(chBtn[i].x, chBtn[i].y, chBtn[i].w, chBtn[i].h, 6, TFT_WHITE);
-
+    tft.drawRoundRect(chBtn[i].x, chBtn[i].y, chBtn[i].w, chBtn[i].h, 6, border);
+    tft.drawRoundRect(chBtn[i].x + 1, chBtn[i].y + 1, chBtn[i].w - 2, chBtn[i].h - 2, 5, border);
     tft.setTextColor(TFT_WHITE);
-    tft.setFont(&fonts::FreeSansBold9pt7b);
+    tft.setFreeFont(FSSB9);
     int16_t tw = tft.textWidth(channels[i].label);
-    tft.setCursor(chBtn[i].x + (chBtn[i].w - tw) / 2, chBtn[i].y + chBtn[i].h / 2 + 6);
+    tft.setCursor(chBtn[i].x + (chBtn[i].w - tw) / 2, chBtn[i].y + chBtn[i].h / 2 - 6);
     tft.print(channels[i].label);
   }
 }
+
 
 void drawValueArea() {
   tft.fillRect(0, valueAreaTop, W, valueAreaH, TFT_BLACK);
 
   Channel &c = channels[activeCh];
+  const bool on = chOn[activeCh];
 
   char buf[24];
-  snprintf(buf, sizeof(buf), "%.2f %s", c.value, c.unit);
 
-  tft.setTextColor(TFT_GREEN);
-  tft.setFont(&fonts::FreeSansBold24pt7b);
+  if (on)
+    snprintf(buf, sizeof(buf), "%.2f %s", c.value, c.unit);
+  else
+    snprintf(buf, sizeof(buf), "OFF");
+
+  tft.setTextColor(on ? TFT_GREEN : TFT_DARKGREY);
+  tft.setFreeFont(FSSB24);
+
   int16_t tw = tft.textWidth(buf);
-  tft.setCursor((W - tw) / 2, valueAreaTop + 38);
+
+  tft.setCursor((W - tw) / 2, valueAreaTop + 30);
   tft.print(buf);
 
-  char rangeBuf[32];
-  snprintf(rangeBuf, sizeof(rangeBuf), "Range: %.1f - %.1f %s", c.minV, c.maxV, c.unit);
+  char rangeBuf[48];
+
+  snprintf(rangeBuf, sizeof(rangeBuf),
+           "%.0f-%.0f %s  ON default: %.2f",
+           c.minV, c.maxV, c.unit, onValue[activeCh]);
+
   tft.setTextColor(TFT_LIGHTGREY);
-  tft.setFont(&fonts::FreeSans9pt7b);
+  tft.setFreeFont(FSS9);
+
   tw = tft.textWidth(rangeBuf);
-  tft.setCursor((W - tw) / 2, valueAreaTop + 68);
+
+  tft.setCursor((W - tw) / 2, valueAreaTop + 52);
   tft.print(rangeBuf);
 }
+
 
 void drawStepButtons() {
   tft.fillRoundRect(btnMinus.x, btnMinus.y, btnMinus.w, btnMinus.h, 6, TFT_RED);
   tft.drawRoundRect(btnMinus.x, btnMinus.y, btnMinus.w, btnMinus.h, 6, TFT_WHITE);
   tft.fillRoundRect(btnPlus.x, btnPlus.y, btnPlus.w, btnPlus.h, 6, TFT_GREEN);
   tft.drawRoundRect(btnPlus.x, btnPlus.y, btnPlus.w, btnPlus.h, 6, TFT_WHITE);
-
   tft.setTextColor(TFT_WHITE);
-  tft.setFont(&fonts::FreeSansBold18pt7b);
+  tft.setFreeFont(FSSB18);
   centerText("-", btnMinus);
   centerText("+", btnPlus);
 }
+
 
 void drawSendButton() {
   tft.fillRoundRect(btnSend.x, btnSend.y, btnSend.w, btnSend.h, 8, TFT_ORANGE);
   tft.drawRoundRect(btnSend.x, btnSend.y, btnSend.w, btnSend.h, 8, TFT_WHITE);
   tft.setTextColor(TFT_BLACK);
-  tft.setFont(&fonts::FreeSansBold12pt7b);
+  tft.setFreeFont(FSSB12);
   centerText("SEND", btnSend);
 }
 
+
+void drawOnOffButtons() {
+  const bool on = chOn[activeCh];
+
+  uint16_t btnColor = on ? TFT_RED : TFT_DARKGREEN;
+
+  tft.fillRoundRect(
+    btnOnOff.x, btnOnOff.y,
+    btnOnOff.w, btnOnOff.h,
+    6, btnColor
+  );
+
+  tft.drawRoundRect(
+    btnOnOff.x, btnOnOff.y,
+    btnOnOff.w, btnOnOff.h,
+    6, TFT_WHITE
+  );
+
+  tft.setTextColor(TFT_WHITE);
+  tft.setFreeFont(FSSB9);
+
+  centerText(on ? "TURN OFF" : "TURN ON", btnOnOff);
+
+  // SET DEFAULT button
+  tft.fillRoundRect(
+    btnSetDef.x, btnSetDef.y,
+    btnSetDef.w, btnSetDef.h,
+    6, TFT_NAVY
+  );
+
+  tft.drawRoundRect(
+    btnSetDef.x, btnSetDef.y,
+    btnSetDef.w, btnSetDef.h,
+    6, TFT_WHITE
+  );
+
+  tft.setTextColor(TFT_WHITE);
+  tft.setFreeFont(FSS9);
+
+  centerText("SET DEFAULT", btnSetDef);
+}
+
+
 void drawStatusArea() {
   tft.fillRect(0, statusAreaTop, W, statusAreaH, TFT_BLACK);
-  tft.setTextColor(statusColor);
-  tft.setFont(&fonts::FreeSans9pt7b);
-  tft.setCursor(8, statusAreaTop + 16);
+  tft.setTextColor(TFT_CYAN);
+  tft.setFreeFont(FSS9);
+  tft.setCursor(8, statusAreaTop + 14);
   tft.print(lastStatus);
 }
+
+
+void drawCommStatus() {
+  if (W == 0) return;
+  tft.fillRect(0, 31, W, 18, TFT_BLACK);
+  tft.setFreeFont(FSS9);
+  tft.setTextColor(aq4Online ? TFT_GREEN : TFT_RED);
+  tft.setCursor(8, 45);
+  tft.print(commStatus);
+}
+
 
 void centerText(const char* txt, Rect r) {
   int16_t tw = tft.textWidth(txt);
